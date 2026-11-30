@@ -14,7 +14,9 @@ from database import (
     delete_product,
     add_image_column,
     add_description_column,
-    cancel_order
+    cancel_order,
+    connect_db,
+    run_migrations
 )
 
 from telegram import(
@@ -1741,6 +1743,13 @@ def main():
     add_image_column()
 
     add_description_column()
+
+    connection = connect_db()
+
+    try:
+        run_migrations(connection)
+    finally:
+        connection.close()
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))

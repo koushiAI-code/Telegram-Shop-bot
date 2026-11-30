@@ -15,6 +15,272 @@ def connect_db():
 
     return connection
 
+
+def get_database_version(cursor):
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        SELECT COALESCE(MAX(version), 0)
+        FROM schema_migrations
+    """)
+
+    return cursor.fetchone()[0]
+
+
+
+def apply_migration(
+    connection,
+    version,
+    name,
+    migration_function,
+    requires_foreign_keys_off=False
+):
+    from datetime import datetime, timezone
+
+    foreign_keys_enabled = connection.execute(
+        "PRAGMA foreign_keys"
+    ).fetchone()[0]
+
+    try:
+        if requires_foreign_keys_off and foreign_keys_enabled:
+            connection.execute("PRAGMA foreign_keys = OFF")
+
+        cursor = connection.cursor()
+
+        cursor.execute("BEGIN IMMEDIATE")
+
+        current_version = get_database_version(cursor)
+
+        if version <= current_version:
+            connection.rollback()
+            return "already_applied"
+
+        if version != current_version + 1:
+            connection.rollback()
+            return "invalid_migration_order"
+
+        migration_function(cursor)
+
+        if requires_foreign_keys_off:
+            cursor.execute("PRAGMA foreign_key_check")
+            violations = cursor.fetchall()
+
+            if violations:
+                raise RuntimeError(
+                    f"Foreign key violations: {violations}"
+                )
+
+        cursor.execute("""
+            INSERT INTO schema_migrations (
+                version,
+                name,
+                applied_at
+            )
+            VALUES (?, ?, ?)
+        """, (
+            version,
+            name,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+        connection.commit()
+        return "success"
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        if requires_foreign_keys_off and foreign_keys_enabled:
+            connection.execute("PRAGMA foreign_keys = ON")
+
+
+def migration_001_baseline(cursor):
+    # Existing database schema.
+    # No changes are required for this migration.
+    pass
+
+
+
+def migration_002_add_unknown_payment_status(cursor):
+
+    cursor.execute("""
+        CREATE TABLE payments_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL CHECK(amount > 0),
+            currency TEXT NOT NULL,
+            gateway TEXT NOT NULL,
+            transaction_id TEXT UNIQUE,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN (
+                    'pending',
+                    'paid',
+                    'failed',
+                    'unknown',
+                    'cancelled',
+                    'refund_pending',
+                    'refunded'
+                )),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            verified_at TEXT,
+            last_checked_at TEXT,
+            next_check_at TEXT,
+            verification_attempts INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(order_id) REFERENCES orders(id)
+        )
+    """)
+
+    cursor.execute("""
+        INSERT INTO payments_new (
+            id,
+            order_id,
+            amount,
+            currency,
+            gateway,
+            transaction_id,
+            status,
+            created_at,
+            verified_at,
+            last_checked_at,
+            next_check_at,
+            verification_attempts
+        )
+        SELECT
+            id,
+            order_id,
+            amount,
+            currency,
+            gateway,
+            transaction_id,
+            status,
+            created_at,
+            verified_at,
+            last_checked_at,
+            next_check_at,
+            verification_attempts
+        FROM payments
+    """)
+
+    cursor.execute("DROP TABLE payments")
+
+    cursor.execute("""
+        ALTER TABLE payments_new
+        RENAME TO payments
+    """)
+
+    cursor.execute("""
+        CREATE INDEX idx_payments_order_id
+        ON payments(order_id)
+    """)
+
+
+def migration_003_create_payment_attempts(cursor):
+
+    cursor.execute("""
+        CREATE TABLE payment_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            payment_id INTEGER NOT NULL,
+
+            operation TEXT NOT NULL
+                CHECK(operation IN (
+                    'create',
+                    'verify',
+                    'refund'
+                )),
+
+            attempt_number INTEGER NOT NULL
+                CHECK(attempt_number > 0),
+
+            idempotency_key TEXT,
+
+            status TEXT NOT NULL
+                CHECK(status IN (
+                    'started',
+                    'succeeded',
+                    'failed',
+                    'unknown',
+                    'retryable'
+                )),
+
+            gateway_reference TEXT,
+
+            http_status INTEGER
+                CHECK(
+                    http_status IS NULL
+                    OR http_status BETWEEN 100 AND 599
+                ),
+
+            error_code TEXT,
+            error_message TEXT,
+
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            next_retry_at TEXT,
+
+            lease_token TEXT,
+            lease_expires_at TEXT,
+
+            UNIQUE(payment_id, operation, attempt_number),
+
+            CHECK(
+                (lease_token IS NULL AND lease_expires_at IS NULL)
+                OR
+                (lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)
+            ),
+
+            FOREIGN KEY(payment_id)
+                REFERENCES payments(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE INDEX idx_payment_attempts_payment_id
+        ON payment_attempts(payment_id)
+    """)
+
+    cursor.execute("""
+        CREATE INDEX idx_payment_attempts_retry
+        ON payment_attempts(status, next_retry_at)
+        WHERE status IN ('unknown', 'retryable')
+    """)
+
+    cursor.execute("""
+        CREATE INDEX idx_payment_attempts_lease
+        ON payment_attempts(lease_expires_at)
+        WHERE status = 'started'
+    """)
+    
+MIGRATIONS = [
+    (1, "baseline_existing_schema", migration_001_baseline),
+    (2, "add_unknown_payment_status", migration_002_add_unknown_payment_status),
+    (3, "create_payment_attempts", migration_003_create_payment_attempts),
+]
+
+
+def run_migrations(connection):
+    for version, name, migration_function in MIGRATIONS:
+        result = apply_migration(
+            connection,
+            version,
+            name,
+            migration_function,
+            requires_foreign_keys_off=(version == 2)
+        )
+
+        if result not in ("success", "already_applied"):
+            raise RuntimeError(
+                f"Migration {version} failed: {result}"
+            )
+
+
 def create_table():
     connection = connect_db()
 
